@@ -1,0 +1,40 @@
+const int trigPin = 9;
+const int echoPin = 10;
+const int ledPin = LED_BUILTIN; // Pin 13
+
+void setup() {
+  pinMode(trigPin, OUTPUT);
+  pinMode(echoPin, INPUT);
+  pinMode(ledPin, OUTPUT);
+  Serial.begin(9600); // Start Serial Monitor at 9600 baud
+}
+
+void loop() {
+  // Clear the trigPin
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+
+  // Send a 10-microsecond ultrasonic pulse
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+
+  // Read the bounce-back time in microseconds
+  long duration = pulseIn(echoPin, HIGH);
+
+  // Convert time to distance in cm (speed of sound = 0.0343 cm/us)
+  float distance = (duration * 0.0343) / 2.0;
+
+  // Check if the object is within the 20 cm to 100 cm range
+  if (distance >= 20.0 && distance <= 100.0) {
+    digitalWrite(ledPin, HIGH); // Turn LED on in range
+    Serial.print("In Range: ");
+    Serial.print(distance);
+    Serial.println(" cm");
+  } else {
+    digitalWrite(ledPin, LOW);  // Turn LED off outside range
+    Serial.println("Out of range (20-100 cm)");
+  }
+
+  delay(200); // Wait 200ms before the next reading
+}
