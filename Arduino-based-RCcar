@@ -1,0 +1,294 @@
+#include <SoftwareSerial.h>
+#include <Servo.h>
+
+// --- PIN DEFINITIONS ---
+const int BT_RX = 2;      // Connect to HC-05 TXD
+const int BT_TX = 3;      // Connect to HC-05 RXD
+
+// L298N Motor Direction Pins
+const int IN1 = 4;        // Motor 1 Forward
+const int IN2 = 5;        // Motor 1 Backward
+const int IN3 = 6;        // Motor 2 Forward
+const int IN4 = 7;        // Motor 2 Backward
+
+// L298N Speed Control Pin (PWM ~)
+const int SPEED_PIN = 11; // Connect to both ENA and ENB on L298N (remove jumpers)
+
+// Status LED & Ultrasonic Sensor (HC-SR04)
+const int LED_PIN  = 8;   // Red LED: ON = Sensor active, OFF = Sensor disabled
+const int TRIG_PIN = 10;  // Moved to Pin 10 so PWM Pin 11 controls motor speed
+const int ECHO_PIN = 12;
+
+// Front Steering Servo
+const int SERVO_PIN = 9;
+
+// --- STEERING ANGLES (30-degree turns from 90-degree center) ---
+const int STEER_CENTER = 90;
+const int STEER_LEFT   = 60;  // 90 - 30 = 60 degrees
+const int STEER_RIGHT  = 120; // 90 + 30 = 120 degrees
+
+// --- OBSTACLE & TIMING SETTINGS ---
+const int STOP_DISTANCE_CM = 25;              // Auto-stop threshold (25 cm)
+const unsigned long SENSOR_INTERVAL  = 100;   // Check distance every 100 ms
+const unsigned long DISPLAY_INTERVAL = 1000;  // Print distance every 1000 ms
+
+SoftwareSerial BT(BT_RX, BT_TX);
+Servo steeringServo;
+
+// --- STATE VARIABLES ---
+bool sensorEnabled    = true;
+bool obstacleDetected = false;
+bool isMovingForward  = false;
+int currentDistance   = 100;
+int motorSpeed        = 200; // Default PWM speed (range 0 to 255)
+
+unsigned long lastSensorTime  = 0;
+unsigned long lastDisplayTime = 0;
+
+// Send messages to both USB Serial Monitor (Wokwi/PC) and HC-05 Bluetooth
+void sendLine(const char* msg) {
+  Serial.println(msg);
+  BT.println(msg);
+}
+
+void setup() {
+  Serial.begin(9600);
+  BT.begin(9600);
+
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(SPEED_PIN, OUTPUT);
+
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  steeringServo.attach(SERVO_PIN);
+  steeringServo.write(STEER_CENTER);
+
+  stopMotors();
+  digitalWrite(LED_PIN, sensorEnabled ? HIGH : LOW);
+
+  sendLine("--- RC Car Ready ---");
+  sendLine("Move: F, B, L, R, C, S | Sensor: T, U, u | Speed: 0-9, q");
+}
+
+void loop() {
+  // 1. Read commands from Serial Monitor (Wokwi / PC testing)
+  if (Serial.available() > 0) {
+    char cmd = Serial.read();
+    if (cmd != '\n' && cmd != '\r') {
+      handleCommand(cmd);
+    }
+  }
+
+  // Read commands from HC-05 Bluetooth module (Phone app)
+  if (BT.available() > 0) {
+    char cmd = BT.read();
+    if (cmd != '\n' && cmd != '\r') {
+      handleCommand(cmd);
+    }
+  }
+
+  // 2. Measure Ultrasonic Distance & Check 25 cm Auto-Stop
+  unsigned long currentTime = millis();
+  if (sensorEnabled && (currentTime - lastSensorTime >= SENSOR_INTERVAL)) {
+    lastSensorTime = currentTime;
+    currentDistance = getDistanceCm();
+
+    if (currentDistance <= STOP_DISTANCE_CM) {
+      if (!obstacleDetected) {
+        obstacleDetected = true;
+        sendLine("ALERT: Obstacle within 25 cm! Forward blocked.");
+      }
+      if (isMovingForward) {
+        stopMotors();
+      }
+    } else {
+      obstacleDetected = false;
+    }
+  }
+
+  // 3. Display Distance in Terminal
+  if (sensorEnabled && (currentTime - lastDisplayTime >= DISPLAY_INTERVAL)) {
+    lastDisplayTime = currentTime;
+    Serial.print("Distance: ");
+    BT.print("Distance: ");
+    if (currentDistance == 999) {
+      sendLine("Clear (>400 cm)");
+    } else {
+      Serial.print(currentDistance);
+      Serial.println(" cm");
+      BT.print(currentDistance);
+      BT.println(" cm");
+    }
+  }
+}
+
+void handleCommand(char cmd) {
+  switch (cmd) {
+    case 'F':
+    case 'f':
+      steeringServo.write(STEER_CENTER);
+      driveForward();
+      break;
+
+    case 'B':
+    case 'b':
+      steeringServo.write(STEER_CENTER);
+      driveBackward();
+      break;
+
+    case 'L':
+    case 'l':
+      steeringServo.write(STEER_LEFT);
+      sendLine("Steering: LEFT 30 deg (Servo at 60 deg)");
+      break;
+
+    case 'R':
+    case 'r':
+      steeringServo.write(STEER_RIGHT);
+      sendLine("Steering: RIGHT 30 deg (Servo at 120 deg)");
+      break;
+
+    case 'C':
+    case 'c':
+      steeringServo.write(STEER_CENTER);
+      sendLine("Steering: CENTER (90 deg)");
+      break;
+
+    case 'G': // Forward + Left
+      steeringServo.write(STEER_LEFT);
+      driveForward();
+      break;
+
+    case 'I': // Forward + Right
+      steeringServo.write(STEER_RIGHT);
+      driveForward();
+      break;
+
+    case 'H': // Backward + Left
+      steeringServo.write(STEER_LEFT);
+      driveBackward();
+      break;
+
+    case 'J': // Backward + Right
+      steeringServo.write(STEER_RIGHT);
+      driveBackward();
+      break;
+
+    case 'S':
+    case 's':
+      stopMotors();
+      sendLine("Motors: STOPPED");
+      break;
+
+    case 'U':
+    case 'W':
+      setSensorState(true);
+      break;
+
+    case 'u':
+    case 'w':
+      setSensorState(false);
+      break;
+
+    case 'T':
+    case 't':
+      setSensorState(!sensorEnabled);
+      break;
+
+    // --- SPEED CONTROL (0 to 9, and q for Max) ---
+    case '0':
+      motorSpeed = 0;
+      analogWrite(SPEED_PIN, 0);
+      sendLine("Speed: 0 (Stopped)");
+      break;
+
+    case '1': case '2': case '3': case '4': case '5':
+    case '6': case '7': case '8': case '9':
+      motorSpeed = map(cmd - '0', 1, 9, 80, 235);
+      if (isMovingForward || digitalRead(IN2) == HIGH) {
+        analogWrite(SPEED_PIN, motorSpeed);
+      }
+      Serial.print("Speed Level ");
+      Serial.print(cmd);
+      Serial.print(" -> PWM: ");
+      Serial.println(motorSpeed);
+      BT.print("Speed Level ");
+      BT.print(cmd);
+      BT.print(" -> PWM: ");
+      BT.println(motorSpeed);
+      break;
+
+    case 'q':
+    case 'Q':
+      motorSpeed = 255;
+      if (isMovingForward || digitalRead(IN2) == HIGH) {
+        analogWrite(SPEED_PIN, motorSpeed);
+      }
+      sendLine("Speed: MAX (PWM: 255)");
+      break;
+  }
+}
+
+void driveForward() {
+  if (sensorEnabled && obstacleDetected) {
+    stopMotors();
+    sendLine("BLOCKED: Obstacle <= 25 cm! Reverse (B) or clear obstacle.");
+    return;
+  }
+  isMovingForward = true;
+  analogWrite(SPEED_PIN, motorSpeed);
+  digitalWrite(IN1, HIGH);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, HIGH);
+  digitalWrite(IN4, LOW);
+  sendLine("Motors: FORWARD");
+}
+
+void driveBackward() {
+  isMovingForward = false;
+  analogWrite(SPEED_PIN, motorSpeed);
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, HIGH);
+  sendLine("Motors: BACKWARD");
+}
+
+void stopMotors() {
+  isMovingForward = false;
+  analogWrite(SPEED_PIN, 0);
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
+}
+
+void setSensorState(bool state) {
+  sensorEnabled = state;
+  digitalWrite(LED_PIN, sensorEnabled ? HIGH : LOW);
+  if (!sensorEnabled) {
+    obstacleDetected = false;
+    sendLine("Ultrasonic Sensor: OFF (LED OFF)");
+  } else {
+    sendLine("Ultrasonic Sensor: ON (LED ON)");
+  }
+}
+
+int getDistanceCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  long duration = pulseIn(ECHO_PIN, HIGH, 25000);
+  if (duration == 0) {
+    return 999;
+  }
+  return duration * 0.034 / 2;
+}
